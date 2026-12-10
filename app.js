@@ -7,7 +7,7 @@ const money=v=>!valid(v)?'—':Math.abs(v)>=1e8?fmt(v/1e8)+'亿':Math.abs(v)>=1e
 const numCode=c=>String(c).endsWith('0')?String(c).slice(0,-1):String(c), meta=n=>INDUSTRY_DEFINITIONS[n]||INDUSTRY_DEFINITIONS[n.replaceAll('･','・')]||{cn:n,group:'其他'};
 let kYears=1;const stockPrices=new Map();
 let historyKey=null,historySalt='',historyBusy=false,historyError='';
-let sessionMaterial=null,dataUpdates=null;
+let sessionMaterial=null,dataUpdates=null,publicationInfo=null;
 let DATA=null, dates=[], byDate=new Map(), byStock=new Map(), epoch=0, busy=false;
 let state={view:'reports',market:'china',report:'',date:'',base:'',sector:'',stock:'',chart:'close',sort:'amount',sectorSort:'change',search:'',page:1};
 const rowObj=r=>Object.fromEntries(DATA.columns.map((c,i)=>[c,r[i]]));
@@ -16,7 +16,7 @@ const rowFor=(code,date=state.date)=>byStock.get(code)?.get(date);
 const prior=()=>dates[dates.indexOf(state.date)-1], baseDay=()=>byDate.get(state.base||prior());
 function accept(data,preserve=false){
  if(data.schemaVersion!==1||!Array.isArray(data.days)||!data.days.length||!Array.isArray(data.columns))throw Error('不支持的数据格式');
- stockPrices.clear();DATA=data; dates=data.days.map(d=>d.date);byDate=new Map();byStock=new Map();
+ stockPrices.clear();DATA=data;publicationInfo=null;renderMarketHealth(); dates=data.days.map(d=>d.date);byDate=new Map();byStock=new Map();
  for(const d of data.days)d.records=d.rows.map(rowObj);
  DATA.days=data.returnsEnriched?data.days:jpEnrichReturns(data.days);
  for(const d of DATA.days){byDate.set(d.date,d);for(const r of d.records){if(!byStock.has(r.code))byStock.set(r.code,new Map());byStock.get(r.code).set(d.date,r);}}
@@ -31,7 +31,15 @@ async function decodeVault(v,material){
  if(parsed.schemaVersion!==1||!Array.isArray(parsed.days)||!parsed.days.length||!Array.isArray(parsed.columns))throw Error('不支持的数据格式');
  return {parsed,key};
 }
-function updateNotice(status){
+function renderMarketHealth(){
+ if(!DATA)return;
+ const panel=$('marketHealth'),expanded=panel.querySelector('details')?.open;
+ panel.innerHTML=MarketHealth.render(DATA,publicationInfo);
+ if(expanded)panel.querySelector('details').open=true;
+}
+function updateNotice(status,publication){
+ if(publication)publicationInfo=publication;
+ renderMarketHealth();
  $('loadStatus').className='load-status'+(status==='offline'?' warn':'');
  const message=status==='offline'?'⚠ 当前为缓存行情，尚未确认最新版本；将自动重试，恢复联网后继续更新。':status==='loading'?'发现新版行情，正在后台下载；当前数据保留，完成后自动更新。':'已核对服务器版本 · 行情自动检查，无更新时无需重复下载。';
  $('loadStatus').innerHTML='<span>'+message+'</span> <button class="quiet" type="button" data-data-retry>检查更新</button>';
@@ -66,7 +74,7 @@ async function unlock(e){
 }
 document.addEventListener('click',e=>{if(e.target.closest('[data-data-retry]'))dataUpdates?.check(true);});
 
-function lock(){epoch++;dataUpdates?.stop();dataUpdates=null;sessionMaterial=null;historyKey=null;stockPrices.clear();historySalt='';historyBusy=false;historyError='';DATA=null;dates=[];byDate.clear();byStock.clear();$('content').replaceChildren();$('heading').replaceChildren();$('controls').replaceChildren();$('status').replaceChildren();$('workspace').hidden=true;$('gate').hidden=false;$('password').value='';$('password').focus();}
+function lock(){epoch++;dataUpdates?.stop();dataUpdates=null;sessionMaterial=null;historyKey=null;stockPrices.clear();historySalt='';historyBusy=false;historyError='';DATA=null;publicationInfo=null;$('marketHealth').replaceChildren();dates=[];byDate.clear();byStock.clear();$('content').replaceChildren();$('heading').replaceChildren();$('controls').replaceChildren();$('status').replaceChildren();$('workspace').hidden=true;$('gate').hidden=false;$('password').value='';$('password').focus();}
 function route(p){historyError='';Object.assign(state,p);const q=new URLSearchParams();for(const key of ['view','market','date','base','sector','stock','chart','report'])if(state[key])q.set(key,state[key]);const h=q.toString();if(location.hash.slice(1)===h)render();else location.hash=h;}
 function readRoute(){if(!DATA)return;const q=new URLSearchParams(location.hash.slice(1));for(const key of ['view','market','date','base','sector','stock','chart','report'])if(q.has(key))state[key]=q.get(key);if(!dates.includes(state.date))state.date=dates.at(-1);if(!dates.includes(state.base)||state.base>=state.date)state.base='';if(!['overview','stocks','sector','stock','help','mapping','reports'].includes(state.view))state.view='overview';if(!['japan','china','usa'].includes(state.market))state.market='japan';if(!['close','change','amount'].includes(state.chart))state.chart='close';render();}
 
@@ -621,7 +629,7 @@ function renderUS(){
  marketColors();
  const china=state.market==='china', marketName=china?'中国 A股':'美国', count=china?31:19, source=china?'https://www.swsresearch.com/institute_sw/allIndex/releasedIndex':'https://nikkei225jp.com/nasdaq/';
  const bundle=china?DATA.cnIndustries:DATA.usIndustries, days=bundle?.days||[];
- $('heading').innerHTML=`<div class="page-head"><div><div class="eyebrow">${china?'CHINA / SHENWAN':'USA / INDUSTRY INDICES'}</div><h1>${marketName}行业指数</h1><p class="subtitle">${china?'申万 2021 · 31 个一级行业 · 官方日报':'S&P 500 与 NASDAQ 分组观察 · 来源网页快照'}</p></div>${china?'<form id="cnQuickForm" class="cn-quick-search" role="search"><label for="cnQuickInput">股票搜索</label><div class="cn-quick-field"><input id="cnQuickInput" type="search" placeholder="股票名称或代码，如紫光 / 000938" autocomplete="off"><button type="submit" class="button">搜索</button></div><div id="cnQuickResults" class="cn-quick-results" hidden></div></form>':''}</div>`;
+ $('heading').innerHTML=`<div class="page-head"><div><div class="eyebrow">${china?'CHINA / SHENWAN':'USA / INDUSTRY INDICES'}</div><h1>${marketName}行业指数</h1><p class="subtitle">${china?'申万 2021 · 31 个一级行业 · 每日收盘':'S&P 500 与 NASDAQ 分组观察 · 每日收盘归档'}</p></div>${china?'<form id="cnQuickForm" class="cn-quick-search" role="search"><label for="cnQuickInput">股票搜索</label><div class="cn-quick-field"><input id="cnQuickInput" type="search" placeholder="股票名称或代码，如紫光 / 000938" autocomplete="off"><button type="submit" class="button">搜索</button></div><div id="cnQuickResults" class="cn-quick-results" hidden></div></form>':''}</div>`;
  $('status').innerHTML='';$('controls').innerHTML='';
  document.querySelectorAll('[data-market]').forEach(b=>b.classList.toggle('active',b.dataset.market===state.market));
  document.querySelectorAll('nav [data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===state.view));
@@ -631,10 +639,13 @@ function renderUS(){
  if(!earlier.some(x=>x.date===usBase))usBase=earlier.at(-1)?.date||'';
  const base=days.find(x=>x.date===usBase), selected=d.rows.find(x=>x.code===usSelected);
  $('status').innerHTML=china?cnUpdateStatus(bundle,d,DATA.cnStocks):`<div class="status ${bundle.status.state==='success'?'':'warn'}"><b>${bundle.status.state==='success'?'● 已读取来源日期快照':bundle.status.state==='waiting_for_close'?'● 等待美股收盘日期快照，保留上次数据':'● 取数异常，保留旧快照'}</b><span>来源日期 ${esc(d.date)} · ${marketName}市场</span><span>归档 ${days.length} 日 · ${count} 个指数</span></div>`;
+ if(d.recoveryNote){
+  const message=document.createElement('p');message.className='chart-note';message.textContent=d.recoveryNote;$('status').append(message);
+ }
  $('controls').innerHTML=`<div class="toolbar"><label>观测日期<select id="usDate">${[...days].reverse().map(x=>`<option ${x.date===usDate?'selected':''}>${x.date}</option>`).join('')}</select></label><label>对比日期<select id="usBase"><option value="">无更早快照</option>${[...earlier].reverse().map(x=>`<option ${x.date===usBase?'selected':''}>${x.date}</option>`).join('')}</select></label><a href="${source}" target="_blank" rel="noopener noreferrer">查看来源网页 ↗</a><button class="button" data-cn-latest>最新</button></div>`;
- const note=china?'<div class="notice">申万官方行业指数日报；7个分组仅方便阅读，不是新增分类层级。31行业始终常显。卡片主涨跌和5／20日为申万指数表现（点位比值），不是个股等权收益；上涨／下跌家数来自同日有效个股，灰色含平盘和缺数。对比差是两日各自日涨跌幅之差。个股与成交量／成交额／涨幅排行按实际覆盖展示；原代表／活跃评分仍缺字段。</div>':'<div class="notice">来源标注的行业指数涨跌，不是行业个股等权统计。两套分类分别排名。仅保存实际获取的日期，不补造历史；代表TOP10、活跃TOP10及真实成交额尚缺。北京时间07:17、08:17独立自动更新；盘中仅有时分的响应不会写入日线。网页未提供最终收盘标志，按来源日期展示快照。</div>';
+ const note=china?'<div class="notice">申万官方行业指数日报；7个分组仅方便阅读，不是新增分类层级。31行业始终常显。卡片主涨跌和5／20日为申万指数表现（点位比值），不是个股等权收益；上涨／下跌家数来自同日有效个股，灰色含平盘和缺数。对比差是两日各自日涨跌幅之差。个股与成交量／成交额／涨幅排行按实际覆盖展示；原代表／活跃评分仍缺字段。</div>':'<div class="notice">来源标注的行业指数涨跌，不是行业个股等权统计。两套分类分别排名。仅保存实际获取的日期，不补造历史；代表TOP10、活跃TOP10及真实成交额尚缺。美股收盘后按交易日检查；盘中仅有时分的响应不会写入日线。网页未提供最终收盘标志，按来源日期展示快照。</div>';
  if(state.view==='help'&&china){$('content').innerHTML=note+'<section class="panel"><h2>中国市场数据口径</h2><p>来源：申万宏源研究官方指数日报。日期取源数据bargaindate，指数点位为closeindex，日涨跌幅为markup。行情日期与抓取时间分别保存；行业与个股按各自来源日期独立更新；申万分析日报缺项时由官方指数历史日线补取。行业缺数显示 —，重复代码或日期异常仍拒绝；已有有效数值不被缺数覆盖。北京时间每日08:17、18:17、19:47随统一任务检查，按交易日更新。历史保留实际获取的数据与覆盖状态；仅有个股的日期不填造行业指数。</p><p>个股来源新浪行情，成交量单位股、成交额单位元。按申万指数当前成分采集；停牌或缺数不参与排行。原代表／活跃分所需的股本、复权历史及筛选条件尚未齐全；当前展示真实成交量、成交额和涨幅榜。个股历史与上榜记录从归档之日起逐日积累。</p></section>';return;}
- if(state.view==='help'){$('content').innerHTML=note+'<section class="panel"><h2>美股数据口径</h2><p>来源：nikkei225jp.com 的行业指数栏目。北京时间每日07:17、08:17独立获取美股行业，19:17、21:17也会随常规任务检查。来源日期与抓取时间分开保存；只显示已获取的记录。对比值为两个日期各自当日涨跌幅之差（百分点），不是区间累计收益。原站股票卖买额属于估算，未纳入本看板。</p></section>';return;}
+ if(state.view==='help'){$('content').innerHTML=note+'<section class="panel"><h2>美股数据口径</h2><p>来源：nikkei225jp.com 的行业指数栏目。按美国交易日和纽约当地收盘时间核对最新归档。来源日期与抓取时间分开保存；只显示已获取的记录。对比值为两个日期各自当日涨跌幅之差（百分点），不是区间累计收益。原站股票卖买额属于估算，未纳入本看板。</p></section>';return;}
  if(state.view==='stocks'&&china){$('content').innerHTML=cnStockPanel();return;}
  if(state.view==='stocks'){$('content').innerHTML=note+'<section class="panel"><h2>本次先接入行业数据</h2><p>个股列表与评分尚未接入。</p><a href="https://nikkei225jp.com/nasdaq/stock.php" target="_blank" rel="noopener noreferrer">查看原站个股页面 ↗</a></section>';return;}
  const card=r=>{if(china)return cnSectorCard(r,cnCardMetrics(r,days,usDate,usBase,DATA.cnStocks?.days?.find(x=>x.date===usDate)));const old=base?.rows.find(x=>x.code===r.code);return `<button class="sector-card" data-us-sector="${esc(r.code)}"><div class="card-top"><h3>${esc(r.name)}</h3><strong class="${tone(r.change)}">${pct(r.change)}</strong></div><div class="native">指数点位 ${fmt(r.level)} · 点数变化 ${fmt(r.delta)}</div><div class="native">对比日涨幅 ${pct(old?.change)} · 差 ${valid(old?.change)&&valid(r.change)?fmt(r.change-old.change)+' 个百分点':'—'}</div></button>`;};
@@ -646,7 +657,7 @@ function renderUS(){
  $('content').innerHTML=(china&&!selected?'<div id="cnMarket">'+ChinaMarket.render(ChinaMarket.adapt(DATA.cnMarket,days),usDate)+'</div>'+cnPeriodOverview(d,days,null)+cnSummary(d,DATA.cnStocks?.days?.find(x=>x.date===d.date)):'')+note+(detail||groups.map(([g,label])=>`<section class="panel"><h2>${label}</h2><div class="grid">${d.rows.filter(r=>r.group===g).sort((a,b)=>(valid(b.change)?b.change:-Infinity)-(valid(a.change)?a.change:-Infinity)).map(card).join('')}</div></section>`).join(''));
  if(china&&!selected&&$('cnMarket'))ChinaMarket.install($('cnMarket'),(code,date)=>{usSelected=code;usDate=date;cnStockCode='';renderUS();window.scrollTo(0,0);},()=>{usDate=days.at(-1).date;usBase='';renderUS();});
 }
-document.addEventListener('click',e=>{const b=e.target.closest('button');if(!DATA||!['usa','china'].includes(state.market)||!b)return;if(b.hasAttribute('data-cn-latest')){usDate=DATA.cnIndustries.days.at(-1).date;usBase='';cnStockCode='';renderUS();}if(b.dataset.usSector){usSelected=b.dataset.usSector;renderUS();}if(b.hasAttribute('data-us-back')){usSelected='';renderUS();}});
+document.addEventListener('click',e=>{const b=e.target.closest('button');if(!DATA||!['usa','china'].includes(state.market)||!b)return;if(b.hasAttribute('data-cn-latest')){const bundle=state.market==='china'?DATA.cnIndustries:DATA.usIndustries;usDate=bundle.days.at(-1).date;usBase='';cnStockCode='';renderUS();}if(b.dataset.usSector){usSelected=b.dataset.usSector;renderUS();}if(b.hasAttribute('data-us-back')){usSelected='';renderUS();}});
 document.addEventListener('change',e=>{if(!DATA||!['usa','china'].includes(state.market))return;if(e.target.id==='usDate'){usDate=e.target.value;usBase='';cnStockCode='';renderUS();}if(e.target.id==='usBase'){usBase=e.target.value;renderUS();}});
 
 let reportMonth='',reportDate='',reportIdentity='';

@@ -14,7 +14,7 @@ function install({initialSha,refresh,notify,env=window}){
    if(receipt.version!==1||!/^[a-f0-9]{64}$/.test(receipt.vaultSha256))throw Error('版本清单无效');
    if(stopped)return;
    if(receipt.vaultSha256!==sha){notify('loading');const current=await refresh(receipt.vaultSha256);if(stopped)return;if(current!==receipt.vaultSha256)throw Error('新版尚未完整到达');sha=current;}
-   if(!stopped)notify('current');
+   if(!stopped)notify('current',{modifiedAt:r.headers?.get?.('Last-Modified')||null,builtAt:receipt.builtAt||null});
   }catch{failed=true;if(!stopped)notify('offline');}
   finally{busy=false;schedule(failed?60000:300000);}
  }
