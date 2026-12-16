@@ -7,7 +7,7 @@ const money=v=>!valid(v)?'—':Math.abs(v)>=1e8?fmt(v/1e8)+'亿':Math.abs(v)>=1e
 const numCode=c=>String(c).endsWith('0')?String(c).slice(0,-1):String(c), meta=n=>INDUSTRY_DEFINITIONS[n]||INDUSTRY_DEFINITIONS[n.replaceAll('･','・')]||{cn:n,group:'其他'};
 let kYears=1;const stockPrices=new Map();
 let historyKey=null,historySalt='',historyBusy=false,historyError='';
-let sessionMaterial=null,dataUpdates=null,publicationInfo=null;
+let sessionMaterial=null,dataUpdates=null,publicationInfo=null,cacheFailed=false;
 let DATA=null, dates=[], byDate=new Map(), byStock=new Map(), epoch=0, busy=false;
 let state={view:'reports',market:'china',report:'',date:'',base:'',sector:'',stock:'',chart:'close',sort:'amount',sectorSort:'change',search:'',page:1};
 const rowObj=r=>Object.fromEntries(DATA.columns.map((c,i)=>[c,r[i]]));
@@ -79,8 +79,8 @@ function renderMarketHealth(){
 function updateNotice(status,publication){
  if(publication)publicationInfo=publication;
  renderMarketHealth();
- $('loadStatus').className='load-status'+(status==='offline'?' warn':'');
- const message=status==='offline'?'⚠ 当前为缓存行情，尚未确认最新版本；将自动重试，恢复联网后继续更新。':status==='loading'?'发现新版行情，正在后台下载；当前数据保留，完成后自动更新。':'已核对服务器版本 · 行情自动检查，无更新时无需重复下载。';
+ $('loadStatus').className='load-status'+(status==='offline'||cacheFailed?' warn':'');
+ const message=status==='offline'?'⚠ 当前为缓存行情，尚未确认最新版本；将自动重试，恢复联网后继续更新。':status==='loading'?'发现新版行情，正在后台下载；当前数据保留，完成后自动更新。':cacheFailed?'本机未能保存加密缓存，下次打开可能需要重新下载。':'已核对服务器版本 · 同版本复用加密缓存，历史明细按需加载。';
  $('loadStatus').innerHTML='<span>'+message+'</span> <button class="quiet" type="button" data-data-retry>检查更新</button>';
 }
 async function refreshData(expectedSha){
@@ -95,8 +95,8 @@ async function refreshData(expectedSha){
  const nextOther=(state.market==='china'?parsed.cnIndustries:parsed.usIndustries)?.days?.at(-1)?.date;
  state.date=DashboardUpdates.followDate(state.date,oldJapan,nextJapan);
  if(nextOther)usDate=DashboardUpdates.followDate(usDate,oldOther,nextOther);
- await loaded.persist();if(attempt!==epoch||material!==sessionMaterial)throw Error('页面已锁定');
- epoch++;historyBusy=false;historyError='';historyKey=key;historySalt=loaded.vault.salt;accept(parsed,true);
+ const cached=await loaded.persist();if(attempt!==epoch||material!==sessionMaterial)throw Error('页面已锁定');
+ cacheFailed=!cached;epoch++;historyBusy=false;historyError='';historyKey=key;historySalt=loaded.vault.salt;accept(parsed,true);
  return loaded.sha256;
 }
 async function unlock(e){
@@ -106,7 +106,7 @@ async function unlock(e){
   $('gateMessage').textContent='正在本机解密并整理数据…';
   const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(password),'PBKDF2',false,['deriveKey']);
   const {parsed,key}=await decodeVault(loaded.vault,material);
-  if(attempt!==epoch)return;await loaded.persist();if(attempt!==epoch)return;
+  if(attempt!==epoch)return;const cached=await loaded.persist();if(attempt!==epoch)return;cacheFailed=!cached;
   historyKey=key;historySalt=loaded.vault.salt;historyError='';sessionMaterial=material;accept(parsed);$('gateMessage').textContent='';
   updateNotice(loaded.source==='offline'?'offline':'current');dataUpdates?.stop();dataUpdates=DashboardUpdates.install({initialSha:loaded.sha256,initialReceipt:loaded.receipt,refresh:refreshData,notify:updateNotice});
  }catch(error){$('gateMessage').textContent=error.message||'暂时无法载入，请重试。';}finally{busy=false;$('unlock').disabled=false;}
@@ -141,7 +141,7 @@ function wantedJapanDates(){
   if(chosen)wanted.add(chosen);
  }
  // Legacy packages did not include historical ranks in the individual series.
- if(state.view==='stock'&&!(DATA.priceRanks&&DATA.priceChunks?.some(c=>c.code===state.stock))){
+ if(state.view==='stock'&&!DATA.priceRanks&&DATA.historyChunks?.[0]?.month){
   const end=dates.indexOf(state.date)+1;
   for(const d of dates.slice(Math.max(0,end-120),end))wanted.add(d);
  }
@@ -243,7 +243,7 @@ function historyNeeds(){
  for(const code of stockPrices.keys())if(code!==stock)stockPrices.delete(code);
  const wanted=report?new Set():wantedJapanDates();
  releaseRows(wanted);
- if(stock&&!stockPrices.has(stock)){
+ if(stock&&!stockPrices.has(stock)&&(report||!day()?.rowsLoaded||rowFor(stock))){
   const part=DATA.priceChunks?.find(p=>p.code===stock);
   if(part)return [{...part,kind:'prices'}];
  }
@@ -261,7 +261,8 @@ function attachDetail(key,body){
  if(key==='japan'){
   if(!Array.isArray(p.days)||p.days.length!==dates.length||p.days.some((d,i)=>d.date!==dates[i]||
     !Array.isArray(d.sectors)||!Array.isArray(d.rows)||d.rows.some(r=>r.length!==DATA.columns.length))||
-    !Array.isArray(p.historyChunks)||!Array.isArray(p.priceChunks))throw Error('日本市场目录异常');
+    !Array.isArray(p.historyChunks)||!Array.isArray(p.priceChunks)||
+    (p.historyChunks[0]?.date&&(p.historyChunks.length!==dates.length||p.historyChunks.some((r,i)=>r.date!==dates[i]||!monthPath.test(r.file)))))throw Error('日本市场目录异常');
   DATA.historyChunks=p.historyChunks;DATA.priceChunks=p.priceChunks;DATA.priceRanks=p.priceRanks===true;
   indexJapan(p.days);
  }else if(key==='japanSectors'){
@@ -329,10 +330,26 @@ async function fetchDetail(part){
  const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes(v.iv)},key,bytes(v.data));
  const body=await inflate(plain);
  if(attempt!==epoch||DATA!==data)return;
- if(part.kind==='detail')attachDetail(part.key,body);
- else if(part.kind==='prices')attachPrices(part,body);
- else attachMonth(part,body);
- await loaded.persist();
+ // The user may have changed markets or dates during decryption.
+ const current=historyNeeds()[0];
+ if(current?.file===part.file){
+  if(part.kind==='detail')attachDetail(part.key,body);
+  else if(part.kind==='prices')attachPrices(part,body);
+  else attachMonth(current,body);
+ }else{
+  // Cache an authenticated late response without putting it back in the active view.
+  const matches=part.kind==='detail'?body.key===part.key&&body.payload:
+    body.market==='japan'&&(part.kind==='prices'?body.code===part.code:
+      part.date?body.day?.date===part.date:body.month===part.month);
+  if(body.schemaVersion!==1||!matches)return;
+ }
+ const cached=await loaded.persist();
+ if(!cached&&attempt===epoch&&DATA===data){
+  cacheFailed=true;
+  $('loadStatus').classList.add('warn');
+  const note=$('loadStatus').querySelector('span');
+  if(note)note.textContent='本机未能保存部分加密缓存，下次打开可能需要重新下载。';
+ }
 }
 function prepareHistory(){
  const [part]=historyNeeds();if(!part)return false;
