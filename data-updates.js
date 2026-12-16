@@ -1,7 +1,7 @@
 (() => {
 'use strict';
 function followDate(selected,previous,next){return !selected||selected===previous?next:selected;}
-function install({initialSha,refresh,notify,env=window}){
+function install({initialSha,initialReceipt,refresh,notify,env=window}){
  let sha=initialSha,stopped=false,busy=false,lastCheck=0,timer;
  const schedule=delay=>{env.clearTimeout(timer);if(!stopped)timer=env.setTimeout(()=>check(true),delay);};
  async function check(force=false){
@@ -20,7 +20,12 @@ function install({initialSha,refresh,notify,env=window}){
  }
  const online=()=>check(true),visible=()=>{if(env.document.visibilityState==='visible')check();};
  env.addEventListener('online',online);env.document.addEventListener('visibilitychange',visible);
- check(true);
+ const now=Date.now(),age=now-(initialReceipt?.checkedAt||0);
+ if(initialReceipt?.version===1 && /^[a-f0-9]{64}$/.test(initialSha) && initialReceipt.vaultSha256===initialSha && age>=0 && age<300000){
+  lastCheck=initialReceipt.checkedAt;
+  notify('current',{modifiedAt:initialReceipt.modifiedAt||null,builtAt:initialReceipt.builtAt||null});
+  schedule(300000-age);
+ }else check(true);
  return {check,stop(){stopped=true;env.clearTimeout(timer);env.removeEventListener('online',online);env.document.removeEventListener('visibilitychange',visible);}};
 }
 if(typeof module!=='undefined'&&module.exports)module.exports={install,followDate};else window.DashboardUpdates={install,followDate};

@@ -14,21 +14,60 @@ const rowObj=r=>Object.fromEntries(DATA.columns.map((c,i)=>[c,r[i]]));
 const day=()=>byDate.get(state.date), sector=()=>day()?.sectors.find(s=>s.code===state.sector), title=s=>meta(s.name).cn;
 const rowFor=(code,date=state.date)=>byStock.get(code)?.get(date);
 const prior=()=>dates[dates.indexOf(state.date)-1], baseDay=()=>byDate.get(state.base||prior());
+// Encrypted files can be reused on disk. Keep only the active detail in plaintext.
+const loadedParts=new Set(),chinaDays=new Map();
+let chinaIndex=null,chinaGroup=null,historyFailure='',japanIndex=null;
+function resetDetails(){
+ loadedParts.clear();chinaDays.clear();chinaIndex=null;chinaGroup=null;japanIndex=null;stockPrices.clear();
+ historyFailure='';JapanMarket.release();ChinaMarket.release();
+}
+function validBundle(v){
+ return [1,2].includes(v?.schemaVersion)&&Array.isArray(v.days)&&v.days.length&&Array.isArray(v.columns)
+  &&(v.schemaVersion===1||(v.parts?.japan?.file&&v.days.every(d=>Array.isArray(d.rows)&&Array.isArray(d.sectors))
+   &&Object.values(v.parts).every(x=>pricePath.test(x.file)&&Number.isSafeInteger(x.bytes)&&x.bytes>0)
+   &&(v.cnStocks?.days||[]).every(d=>!d.lazy||v.parts['chinaDay:'+d.date])));
+}
+function indexJapan(days){
+ byStock.clear();byDate.clear();
+ for(const d of days){
+  d.records=d.rows.map(rowObj);
+  if(DATA.returnsEnriched)d.rows=[]; // no second copy of the same Japanese stock rows
+ }
+ DATA.days=DATA.returnsEnriched?days:jpEnrichReturns(days);
+ for(const d of DATA.days){byDate.set(d.date,d);indexRows(d);}
+}
+function indexRows(d){
+ for(const r of d.records){
+  if(!byStock.has(r.code))byStock.set(r.code,new Map());
+  byStock.get(r.code).set(d.date,r);
+ }
+}
 function accept(data,preserve=false){
- if(data.schemaVersion!==1||!Array.isArray(data.days)||!data.days.length||!Array.isArray(data.columns))throw Error('不支持的数据格式');
- stockPrices.clear();DATA=data;publicationInfo=null;renderMarketHealth(); dates=data.days.map(d=>d.date);byDate=new Map();byStock=new Map();
- for(const d of data.days)d.records=d.rows.map(rowObj);
- DATA.days=data.returnsEnriched?data.days:jpEnrichReturns(data.days);
- for(const d of DATA.days){byDate.set(d.date,d);for(const r of d.records){if(!byStock.has(r.code))byStock.set(r.code,new Map());byStock.get(r.code).set(d.date,r);}}
+ if(!validBundle(data))throw Error('不支持的数据格式');
+ resetDetails();DATA=data;publicationInfo=null;renderMarketHealth();dates=data.days.map(d=>d.date);
+ indexJapan(data.days);
+ if(data.parts){japanIndex=data.days;chinaIndex=data.cnIndustries?.days;if(chinaIndex)data.cnIndustries.days=chinaIndex.slice();}
  if(!preserve||!dates.includes(state.date))state.date=dates.at(-1);$('gate').hidden=true;$('workspace').hidden=false;if(preserve)render();else readRoute();
 }
-function bytes(s){return Uint8Array.from(atob(s),c=>c.charCodeAt(0));}
+function bytes(s){
+ if(s instanceof Uint8Array)return s;
+ if(Uint8Array.fromBase64)return Uint8Array.fromBase64(s);
+ const out=new Uint8Array(s.length/4*3-(s.endsWith('==')?2:s.endsWith('=')?1:0));
+ for(let i=0,j=0;i<s.length;i+=65536){
+  const block=atob(s.slice(i,i+65536));
+  for(let k=0;k<block.length;k++)out[j++]=block.charCodeAt(k);
+ }
+ return out;
+}
+function inflate(plain){
+ return new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'))).json();
+}
 async function decodeVault(v,material){
  const key=await crypto.subtle.deriveKey({name:'PBKDF2',salt:bytes(v.salt),iterations:v.iterations,hash:'SHA-256'},material,{name:'AES-GCM',length:256},false,['decrypt']);
  let plain;try{plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes(v.iv)},key,bytes(v.data));}catch{throw Error('密码不正确，或加密文件损坏。请重新输入网站访问密码。');}
  if(!('DecompressionStream' in window))throw Error('请使用新版 Chrome、Safari 或 Edge 打开。');
- const parsed=JSON.parse(await new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
- if(parsed.schemaVersion!==1||!Array.isArray(parsed.days)||!parsed.days.length||!Array.isArray(parsed.columns))throw Error('不支持的数据格式');
+ const parsed=await inflate(plain);
+ if(!validBundle(parsed))throw Error('不支持的数据格式');
  return {parsed,key};
 }
 function renderMarketHealth(){
@@ -47,7 +86,7 @@ function updateNotice(status,publication){
 async function refreshData(expectedSha){
  if(!DATA||!sessionMaterial)throw Error('页面已锁定');
  const attempt=epoch,material=sessionMaterial;
- const loaded=await DashboardVault.load();
+ const loaded=await DashboardVault.load({expectedSha});
  if(loaded.source==='offline'||loaded.sha256!==expectedSha)throw Error('新版下载尚未成功');
  const {parsed,key}=await decodeVault(loaded.vault,material);
  if(attempt!==epoch||!DATA||material!==sessionMaterial)throw Error('页面已锁定');
@@ -61,7 +100,7 @@ async function refreshData(expectedSha){
  return loaded.sha256;
 }
 async function unlock(e){
- e.preventDefault();if(busy)return;busy=true;const attempt=++epoch;const password=$('password').value;$('password').value='';$('unlock').disabled=true;$('gateMessage').textContent='正在下载并解密数据…';
+ e.preventDefault();if(busy)return;busy=true;const attempt=++epoch;const password=$('password').value;$('password').value='';$('unlock').disabled=true;$('gateMessage').textContent='正在核对数据版本…';
  try{
   const loaded=await DashboardVault.load({notify:message=>{$('gateMessage').textContent=message;}});
   $('gateMessage').textContent='正在本机解密并整理数据…';
@@ -69,60 +108,245 @@ async function unlock(e){
   const {parsed,key}=await decodeVault(loaded.vault,material);
   if(attempt!==epoch)return;await loaded.persist();if(attempt!==epoch)return;
   historyKey=key;historySalt=loaded.vault.salt;historyError='';sessionMaterial=material;accept(parsed);$('gateMessage').textContent='';
-  updateNotice(loaded.source==='offline'?'offline':'current');dataUpdates?.stop();dataUpdates=DashboardUpdates.install({initialSha:loaded.sha256,refresh:refreshData,notify:updateNotice});
+  updateNotice(loaded.source==='offline'?'offline':'current');dataUpdates?.stop();dataUpdates=DashboardUpdates.install({initialSha:loaded.sha256,initialReceipt:loaded.receipt,refresh:refreshData,notify:updateNotice});
  }catch(error){$('gateMessage').textContent=error.message||'暂时无法载入，请重试。';}finally{busy=false;$('unlock').disabled=false;}
 }
 document.addEventListener('click',e=>{if(e.target.closest('[data-data-retry]'))dataUpdates?.check(true);});
 
-function lock(){epoch++;dataUpdates?.stop();dataUpdates=null;sessionMaterial=null;historyKey=null;stockPrices.clear();historySalt='';historyBusy=false;historyError='';DATA=null;publicationInfo=null;$('marketHealth').replaceChildren();dates=[];byDate.clear();byStock.clear();$('content').replaceChildren();$('heading').replaceChildren();$('controls').replaceChildren();$('status').replaceChildren();$('workspace').hidden=true;$('gate').hidden=false;$('password').value='';$('password').focus();}
+function lock(){epoch++;dataUpdates?.stop();dataUpdates=null;sessionMaterial=null;historyKey=null;resetDetails();historySalt='';historyBusy=false;historyError='';DATA=null;publicationInfo=null;$('marketHealth').replaceChildren();dates=[];byDate.clear();byStock.clear();$('content').replaceChildren();$('heading').replaceChildren();$('controls').replaceChildren();$('status').replaceChildren();$('workspace').hidden=true;$('gate').hidden=false;$('password').value='';$('password').focus();}
 function route(p){historyError='';Object.assign(state,p);const q=new URLSearchParams();for(const key of ['view','market','date','base','sector','stock','chart','report'])if(state[key])q.set(key,state[key]);const h=q.toString();if(location.hash.slice(1)===h)render();else location.hash=h;}
 function readRoute(){if(!DATA)return;const q=new URLSearchParams(location.hash.slice(1));for(const key of ['view','market','date','base','sector','stock','chart','report'])if(q.has(key))state[key]=q.get(key);if(!dates.includes(state.date))state.date=dates.at(-1);if(!dates.includes(state.base)||state.base>=state.date)state.base='';if(!['overview','stocks','sector','stock','help','mapping','reports'].includes(state.view))state.view='overview';if(!['japan','china','usa'].includes(state.market))state.market='japan';if(!['close','change','amount'].includes(state.chart))state.chart='close';render();}
 
-function historyNeeds(){
- if(!DATA?.historyChunks?.length||state.market!=='japan'||['help','mapping'].includes(state.view))return [];
- if(state.view==='reports'){
-  const s=selectedReport();const part=s.kind==='stock'&&!stockPrices.has(s.code)?DATA.priceChunks?.find(p=>p.code===s.code):null;
-  return part?[{...part,kind:'prices'}]:[];
- }
- let wanted=[state.date];
- if(state.view==='stock')wanted=dates.slice(Math.max(0,dates.indexOf(state.date)-119),dates.indexOf(state.date)+1);
+const pricePath=/^prices\/[a-zA-Z0-9]{2}\/[a-zA-Z0-9]{1,12}\.[a-f0-9]{16}\.(?:json|bin)$/;
+const monthPath=/^history\/japan-\d{4}-\d{2}(?:-\d{2})?\.[a-f0-9]{16}\.(?:json|bin)$/;
+const cnSnapshot=date=>DATA.cnStocks?.days?.find(d=>d.date===date);
+function chinaSeries(code,cutoff){
+ const initial=DATA.cnStocks?.initialSeries;
+ const bars=initial?.code===code?initial.rows:chinaGroup?.stocks[code];
+ if(DATA.parts&&!bars)throw Error('未取得该股票的历史记录');
+ const map=bars&&new Map(bars.map(r=>[r.date,r]));
+ return (DATA.cnStocks?.days||[]).filter(d=>!cutoff||d.date<=cutoff)
+  .map(d=>({date:d.date,...(map?map.get(d.date):d.rows.find(r=>r.code===code))}));
+}
+function sectorTotal(snap,code){
+ if(snap?.lazy)return snap.sectorAmounts?.[code]??null;
+ const rows=snap?.rows.filter(r=>r.sector===code||r.sectorCode===code)||[];
+ return rows.length&&rows.every(r=>valid(r.amount))?rows.reduce((sum,r)=>sum+r.amount,0):null;
+}
+function wantedJapanDates(){
+ const wanted=new Set([state.date]);
  if(state.view==='sector'&&jpCalendar.key===state.sector+'|'+state.date){
-  const chosen=jpCalendar.date||dates.filter(d=>d.startsWith(jpCalendar.month)&&d<=state.date).at(-1);
-  if(chosen)wanted.push(chosen);
+  const chosen=jpCalendar.date||dates.findLast(d=>d.startsWith(jpCalendar.month)&&d<=state.date&&
+    byDate.get(d).sectors.some(s=>s.code===state.sector&&valid(s.count)));
+  if(chosen)wanted.add(chosen);
  }
- const missing=new Set(wanted.filter(d=>byDate.get(d)&&!byDate.get(d).rowsLoaded).map(d=>d.slice(0,7)));
- const needed=DATA.historyChunks.filter(c=>missing.has(c.month));
- if(state.view==='stock'&&!stockPrices.has(state.stock)){
-  const part=DATA.priceChunks?.find(c=>c.code===state.stock);if(part)needed.push({...part,kind:'prices'});
+ // Legacy packages did not include historical ranks in the individual series.
+ if(state.view==='stock'&&!(DATA.priceRanks&&DATA.priceChunks?.some(c=>c.code===state.stock))){
+  const end=dates.indexOf(state.date)+1;
+  for(const d of dates.slice(Math.max(0,end-120),end))wanted.add(d);
  }
- return needed;
+ return wanted;
+}
+function releaseRows(wanted){
+ if(!DATA.historyChunks?.length)return;
+ for(const d of DATA.days){
+  if(!d.rowsLoaded||d.date===dates.at(-1)||wanted.has(d.date))continue;
+  for(const r of d.records){
+   const records=byStock.get(r.code);
+   records?.delete(d.date);
+   if(!records?.size)byStock.delete(r.code);
+  }
+  d.records=[];d.rows=[];d.rowsLoaded=false;
+  if(d.lazySectors&&!loadedParts.has('japanSectors'))d.sectors=[];
+ }
+}
+function chinaRange(key){
+ const count=chinaIndex.length;
+ if(!DATA.parts.chinaRecent)return [0,count-2];
+ return key==='chinaRecent'?[count-64,count-2]:[0,count-64];
+}
+function keepParts(keep){
+ for(const key of loadedParts){
+  if(keep.has(key))continue;
+  if(key==='japan'){
+   indexJapan(japanIndex);
+   delete DATA.priceChunks;delete DATA.historyChunks;delete DATA.priceRanks;
+  }else if(key==='japanSectors'){
+   for(const d of DATA.days)if(d.lazySectors&&!d.rowsLoaded)d.sectors=[];
+  }else if(key==='chinaIndustries'||key==='chinaRecent'){
+   const [start,end]=chinaRange(key);
+   for(let i=start;i<end;i++)DATA.cnIndustries.days[i]=chinaIndex[i];
+  }else if(key.startsWith('chinaDay:')){
+   const date=key.slice(9),saved=chinaDays.get(date);
+   DATA.cnStocks.days[saved.index]=saved.day;chinaDays.delete(date);
+  }else if(key.startsWith('chinaStock:'))chinaGroup=null;
+  else if(key==='cnMarket'){delete DATA.cnMarket;ChinaMarket.release();}
+  else if(key==='jpMarket'){delete DATA.jpMarket;JapanMarket.release();}
+  loadedParts.delete(key);
+ }
+}
+function detailKeys(){
+ const keys=new Set(),add=k=>{if(DATA.parts[k])keys.add(k);};
+ if(state.view==='mapping')return keys;
+ if(state.market==='japan'){
+  add('japan');
+  if(state.view==='overview')add('jpMarket');
+  if(!loadedParts.has('japan'))return keys;
+  const history=state.view==='reports'?selectedReport().kind==='sector':
+    state.view==='sector'||(state.view==='overview'&&baseDay()?.lazySectors)||
+    (day()?.lazySectors&&!DATA.historyChunks?.[0]?.date);
+  if(history)add('japanSectors');
+ }else if(state.market==='china'){
+  let code='';
+  if(state.view==='reports'){
+   const sel=selectedReport();if(sel.kind==='stock')code=sel.code;else {add('chinaRecent');add('chinaIndustries');}
+  }else{
+   const days=DATA.cnIndustries?.days||[],d=days.find(x=>x.date===usDate)||days.at(-1);
+   if(!d)return keys;
+   add('chinaDay:'+d.date);
+   const overview=!['help','stocks'].includes(state.view);
+   const i=days.indexOf(d),earliest=days.length-64;
+   const recent=DATA.parts.chinaRecent&&i>=earliest;
+   if(overview||i<days.length-2){
+    if(recent)add('chinaRecent');
+    // Recent overview needs two months for the heatmap and 20 full prior sessions.
+    const needsOlder=!recent||overview&&(usSelected||i-earliest<48||usBase&&usBase<days[earliest].date);
+    if(needsOlder)add('chinaIndustries');
+   }
+   if(d.lazy&&!loadedParts.has('chinaIndustries')&&!loadedParts.has('chinaRecent'))return keys;
+   const sector=d.rows.find(r=>r.code===usSelected);
+   if(state.view!=='help'){
+    if(state.view==='stocks'||sector)code=cnStockCode;
+    else add('cnMarket');
+    if(sector&&!code&&state.view!=='stocks'){
+     const history=days.filter(x=>x.date<=d.date&&x.rows.some(r=>r.code===sector.code));
+     const inMonth=history.filter(x=>x.date.startsWith(cnCalendarMonth));
+     const chosen=inMonth.find(x=>x.date===cnCalendarDate)||inMonth.at(-1)||history.at(-1);
+     if(chosen)add('chinaDay:'+chosen.date);
+    }
+   }
+  }
+  if(code&&DATA.cnStocks?.initialSeries?.code!==code)add('chinaStock:'+code.slice(-2));
+ }
+ return keys;
+}
+function historyNeeds(){
+ if(DATA.parts){
+  const keys=detailKeys();keepParts(keys);
+  for(const key of keys)if(!loadedParts.has(key))return [{...DATA.parts[key],key,kind:'detail'}];
+ }
+ if(state.market!=='japan'||state.view==='mapping'){
+  stockPrices.clear();return [];
+ }
+ const report=state.view==='reports'?selectedReport():null;
+ const stock=report?.kind==='stock'?report.code:state.view==='stock'?state.stock:'';
+ for(const code of stockPrices.keys())if(code!==stock)stockPrices.delete(code);
+ const wanted=report?new Set():wantedJapanDates();
+ releaseRows(wanted);
+ if(stock&&!stockPrices.has(stock)){
+  const part=DATA.priceChunks?.find(p=>p.code===stock);
+  if(part)return [{...part,kind:'prices'}];
+ }
+ for(const date of wanted){
+  const d=byDate.get(date);
+  if(!d||d.rowsLoaded)continue;
+  const part=DATA.historyChunks?.find(c=>c.date===date||c.month===date.slice(0,7));
+  if(part)return [{...part,kind:'month',wanted}];
+ }
+ return [];
+}
+function attachDetail(key,body){
+ const p=body.payload;
+ if(body.schemaVersion!==1||body.key!==key||!p)throw Error('明细内容与目录不一致');
+ if(key==='japan'){
+  if(!Array.isArray(p.days)||p.days.length!==dates.length||p.days.some((d,i)=>d.date!==dates[i]||
+    !Array.isArray(d.sectors)||!Array.isArray(d.rows)||d.rows.some(r=>r.length!==DATA.columns.length))||
+    !Array.isArray(p.historyChunks)||!Array.isArray(p.priceChunks))throw Error('日本市场目录异常');
+  DATA.historyChunks=p.historyChunks;DATA.priceChunks=p.priceChunks;DATA.priceRanks=p.priceRanks===true;
+  indexJapan(p.days);
+ }else if(key==='japanSectors'){
+  const days=DATA.days.filter(d=>d.lazySectors);
+  if(!Array.isArray(p)||days.length!==p.length||p.some((r,i)=>r.date!==days[i].date||!Array.isArray(r.sectors)))throw Error('行业历史校验失败');
+  days.forEach((d,i)=>{d.sectors=p[i].sectors;});
+ }else if(key==='chinaIndustries'||key==='chinaRecent'){
+  const [start,end]=chinaRange(key);
+  if(!Array.isArray(p)||p.length!==end-start||p.some((d,i)=>d.date!==chinaIndex[start+i].date||!Array.isArray(d.rows)))throw Error('A股行业历史校验失败');
+  p.forEach((d,i)=>{DATA.cnIndustries.days[start+i]=d;});
+ }else if(key.startsWith('chinaDay:')){
+  const index=DATA.cnStocks.days.findIndex(d=>d.date===p.date&&d.lazy);
+  if(index<0||key!=='chinaDay:'+p.date||!Array.isArray(p.rows)||!Array.isArray(p.sectors))throw Error('A股历史日期校验失败');
+  chinaDays.set(p.date,{index,day:DATA.cnStocks.days[index]});DATA.cnStocks.days[index]=p;
+ }else if(key.startsWith('chinaStock:')){
+  if(!p.stocks||!Object.keys(p.stocks).length||Object.entries(p.stocks).some(([code,rows])=>
+   !code.endsWith(key.slice(-2))||!Array.isArray(rows)||rows.some((r,i)=>r.code!==code||!r.date||(i&&r.date<=rows[i-1].date))))throw Error('A股历史行情校验失败');
+  chinaGroup=p;
+ }else if(key==='cnMarket'||key==='jpMarket')DATA[key]=p;
+ else throw Error('未知行情类型');
+ loadedParts.add(key);
+}
+function attachPrices(part,body){
+ const bars=body.bars,ranks=body.amountRanks;
+ if(body.schemaVersion!==1||body.market!=='japan'||body.code!==part.code||
+  !['date,open,high,low,close,volume,amount','date,open,high,low,close,volume,amount,change'].includes(body.columns?.join(','))||
+  !Array.isArray(bars)||bars.length!==part.days||bars.some((r,i)=>!Array.isArray(r)||r.length!==body.columns.length||!byDate.has(r[0])||
+   (i>0&&bars[i-1][0]>=r[0])||r.slice(1).some(v=>v!==null&&!valid(v)))||
+  (DATA.priceRanks&&(!Array.isArray(ranks)||ranks.length!==bars.length||ranks.some(v=>v!==null&&(!Number.isInteger(v)||v<1)))))
+  throw Error('个股日K历史校验失败');
+ stockPrices.set(part.code,bars.map((r,j)=>{
+  const row=Object.fromEntries(body.columns.map((c,i)=>[c,r[i]]));
+  if(DATA.priceRanks)row.amountRank=ranks[j];
+  return row;
+ }));
+}
+function attachMonth(part,body){
+ if(part.date){
+  const d=body.day,target=byDate.get(part.date);
+  if(body.schemaVersion!==1||body.market!=='japan'||!target||d?.date!==part.date||!Array.isArray(d.rows)||
+    d.rows.some(r=>!Array.isArray(r)||r.length!==DATA.columns.length)||!Array.isArray(d.sectors))throw Error('日股日期校验失败');
+  if(!target.rowsLoaded){
+   target.records=d.rows.map(rowObj);target.rowsLoaded=true;indexRows(target);
+   if(target.lazySectors&&!loadedParts.has('japanSectors'))target.sectors=d.sectors;
+  }
+  return;
+ }
+ const expected=dates.filter(d=>d.startsWith(part.month));
+ if(body.schemaVersion!==1||body.market!=='japan'||body.month!==part.month||!Array.isArray(body.days)||
+  body.days.length!==expected.length||body.days.some((d,i)=>d.date!==expected[i]||!Array.isArray(d.rows)||
+    d.rows.some(r=>!Array.isArray(r)||r.length!==DATA.columns.length)))throw Error('历史记录校验失败');
+ for(const item of body.days){
+  const target=byDate.get(item.date);
+  if(!part.wanted.has(item.date)||target.rowsLoaded)continue;
+  target.records=item.rows.map(rowObj);target.rowsLoaded=true;indexRows(target);
+ }
+}
+async function fetchDetail(part){
+ const attempt=epoch,data=DATA,key=historyKey,salt=historySalt;
+ if(!(part.kind==='month'?monthPath:pricePath).test(part.file))throw Error('历史文件路径无效');
+ const loaded=await DashboardVault.load({url:new URL(part.file,location.href).href,timeoutMs:60000});
+ const v=loaded.vault;
+ if(attempt!==epoch||DATA!==data)return;
+ if(v.salt!==salt)throw Error('历史文件版本不匹配');
+ const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes(v.iv)},key,bytes(v.data));
+ const body=await inflate(plain);
+ if(attempt!==epoch||DATA!==data)return;
+ if(part.kind==='detail')attachDetail(part.key,body);
+ else if(part.kind==='prices')attachPrices(part,body);
+ else attachMonth(part,body);
+ await loaded.persist();
 }
 function prepareHistory(){
- const needed=historyNeeds();if(!needed.length)return false;
- if(historyError){$('content').innerHTML='<section class="panel"><h3>历史数据尚未加载</h3><p>'+esc(historyError)+'</p><button class="button" data-history-retry>重新加载</button></section>';return true;}
- $('content').innerHTML='<section class="panel"><h3>正在加载所选历史</h3><p>按需读取 '+needed.length+' 个加密历史文件，已载入的文件会复用；日K长历史仅加载所选股票。</p></section>';
+ const [part]=historyNeeds();if(!part)return false;
+ if(historyError&&historyFailure===part.file){
+  $('content').innerHTML='<section class="panel"><h3>明细尚未加载</h3><p>'+esc(historyError)+'</p><button class="button" data-history-retry>重新加载</button></section>';return true;
+ }
+ $('content').innerHTML='<section class="panel" role="status"><h3>正在读取所选行情…</h3><p>优先使用本机加密缓存。</p></section>';
  if(historyBusy)return true;
- historyBusy=true;const attempt=epoch,data=DATA,key=historyKey,salt=historySalt;
- (async()=>{
-  for(const part of needed){
-   if(attempt!==epoch||DATA!==data)return;
-   if(!(part.kind==='prices'?/^prices\/[a-zA-Z0-9]{2}\/[a-zA-Z0-9]{1,12}\.[a-f0-9]{16}\.json$/:/^history\/japan-\d{4}-\d{2}\.[a-f0-9]{16}\.json$/).test(part.file))throw Error('历史文件路径无效');
-   const loaded=await DashboardVault.load({url:new URL(part.file,location.href).href,timeoutMs:60000});
-   const v=loaded.vault;if(v.salt!==salt)throw Error('历史文件版本不匹配，请重新进入网站');
-   const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes(v.iv)},key,bytes(v.data));
-   const body=JSON.parse(await new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
-   if(part.kind==='prices'){
-    if(body.schemaVersion!==1||body.market!=='japan'||body.code!==part.code||!['date,open,high,low,close,volume,amount','date,open,high,low,close,volume,amount,change'].includes(body.columns?.join(','))||!Array.isArray(body.bars)||body.bars.length!==part.days||body.bars.some((r,i)=>!Array.isArray(r)||r.length!==body.columns.length||!dates.includes(r[0])||(i>0&&body.bars[i-1][0]>=r[0])||r.slice(1).some(v=>v!==null&&!valid(v))))throw Error('个股日K历史校验失败');
-    if(attempt!==epoch||DATA!==data)return;
-    stockPrices.set(part.code,body.bars.map(r=>Object.fromEntries(body.columns.map((c,i)=>[c,r[i]]))));await loaded.persist();continue;
-   }
-   const expected=data.days.filter(d=>d.date.startsWith(part.month)).map(d=>d.date);
-   if(body.schemaVersion!==1||body.market!=='japan'||body.month!==part.month||!Array.isArray(body.days)||body.days.length!==expected.length||new Set(body.days.map(d=>d.date)).size!==expected.length||body.days.some(d=>!expected.includes(d.date)||!Array.isArray(d.rows)||d.rows.some(r=>!Array.isArray(r)||r.length!==data.columns.length)))throw Error('历史记录校验失败');
-   if(attempt!==epoch||DATA!==data)return;
-   for(const item of body.days){const target=byDate.get(item.date);target.rows=item.rows;target.records=item.rows.map(rowObj);target.rowsLoaded=true;for(const r of target.records){if(!byStock.has(r.code))byStock.set(r.code,new Map());byStock.get(r.code).set(item.date,r);}}
-   await loaded.persist();
+ historyBusy=true;const attempt=epoch,data=DATA;
+ fetchDetail(part).catch(()=>{
+  if(attempt===epoch&&DATA===data){
+   historyFailure=part.file;historyError='暂时无法读取或验证这份行情。已保存的数据保留，请联网后重试或检查更新。';
   }
- })().catch(()=>{if(attempt===epoch&&DATA===data)historyError='无法读取或验证所选历史。已载入数据保留，请联网后重试；旧日期不会用今天的数据代替。';}).finally(()=>{if(attempt===epoch&&DATA===data){historyBusy=false;render();}});
+ }).finally(()=>{if(attempt===epoch&&DATA===data){historyBusy=false;render();}});
  return true;
 }
 document.addEventListener('click',e=>{if(e.target.closest('[data-history-retry]')){historyError='';render();}});
@@ -368,8 +592,8 @@ function candlePanel(points,cutoff,label){return CandleCharts.render(points,{cut
 document.addEventListener('click',e=>{const b=e.target.closest('[data-k-years]');if(!b||!DATA)return;const n=Number(b.dataset.kYears);if(![1,2,3,4,5].includes(n))return;kYears=n;const top=b.closest('.candle-panel').getBoundingClientRect().top;render();const panel=document.querySelector('.candle-panel');if(panel)window.scrollBy(0,panel.getBoundingClientRect().top-top);});
 function cnIndustryTrends(code,days,cutoff){
  const points=days.filter(d=>d.date<=cutoff).map(d=>{
- const index=d.rows.find(r=>r.code===code),snap=DATA.cnStocks?.days?.find(x=>x.date===d.date),rs=snap?.rows.filter(r=>r.sector===code||r.sectorCode===code)||[];
- return {date:d.date,open:index?.open,high:index?.high,low:index?.low,close:index?.level,level:index?.level??null,amount:rs.length&&rs.every(r=>valid(r.amount))?rs.reduce((sum,r)=>sum+r.amount,0):null};
+ const index=d.rows.find(r=>r.code===code),snap=cnSnapshot(d.date);
+ return {date:d.date,open:index?.open,high:index?.high,low:index?.low,close:index?.level,level:index?.level??null,amount:sectorTotal(snap,code)};
  });
  return candlePanel(points,cutoff,'行业指数 · 日K线（点）')+trendPanel(points,'amount','已采集成分股成交额 · 均额线',cutoff,money)+'<p class="chart-note">成交额为当日已采集成分股真实金额之和，非官方行业总额；缺失样本和成分变化会影响可比性。不同市场不混合计算。</p>';
 }
@@ -379,7 +603,11 @@ function sectorView(){
  const rs=day().records.filter(r=>r.sector===s.code),b=baseDay()?.sectors.find(x=>x.code===s.code),series=dates.filter(d=>d<=state.date).map(d=>({date:d,...byDate.get(d).sectors.find(x=>x.code===s.code)}));
  return `<div class="breadcrumb"><button data-view="overview">← 全部行业</button> / ${esc(meta(s.name).group)} / ${esc(title(s))}</div><div class="summary">${metric('成分股等权涨跌',pct(s.change),`${s.valid}/${s.count}只有效`,tone(s.change))}${metric('上涨占比',pct(s.valid?s.up/s.valid*100:null),'分母为涨跌幅有效的普通股')}${metric('已获取成交额',money(s.amount),'日元 · '+s.amountValid+'/'+s.count+'只')}${metric('相较对比日的涨跌幅差',valid(s.change)&&valid(b?.change)?fmt(s.change-b.change)+'pp':'—',baseDay()?.date||'缺少对比记录')}</div>${trendPanel(series,'change','行业日涨跌 · 5 / 10 / 20 / 60 / 90日均值（%）',state.date,pct)}<p class="chart-note">${esc(title(s))}（${esc(s.name)}）· 曲线是每天成分股等权涨跌及其均值，不是行业指数价格均线，也不是5/10/20日累计涨跌；各日有效样本可能变化。</p>${trendPanel(series,'amount','已获取行业成交额 · 5 / 10 / 20 / 60 / 90日均额（日元）',state.date,money)}${jpIndustryCalendar(s,series)}${jpStockRankPanel(rs)}<details class="panel"><summary>代表／活跃TOP10的数据状态</summary><p>当前量额和涨跌排行来自真实归档，未套用原代表／活跃评分。历史自由流通市值、原入池字段仍未齐全，原评分榜单保留缺失。</p></details>${rowsPanel(rs,'行业成分股检索')}`;
 }
-function stockView(){const r=rowFor(state.stock);if(!r)return '<div class="empty">该股票在所选日期没有普通股记录，请更换日期。</div>';const s=day().sectors.find(x=>x.code===r.sector),history=[...byStock.get(r.code)].filter(([d])=>d<=state.date).sort(([a],[b])=>a.localeCompare(b)).map(([date,v])=>({date,...v}));const badges=history.filter(x=>valid(x.amountRank)&&x.amountRank<=10);const b=rowFor(r.code,baseDay()?.date||'');const previousAmount20=rollingValues(dates.filter(d=>d<=state.date).map(date=>({date,amount:rowFor(r.code,date)?.amount})),'amount',20,true).at(-1);const metrics=[['开盘',fmt(r.open)+' 日元'],['最高 / 最低',fmt(r.high)+' / '+fmt(r.low)],['成交量',fmt(r.volume,0)+' 股'],['真实成交额',money(r.amount)+' 日元'],['5日涨跌',pct(r.return5)],['10日涨跌',pct(r.return10)],['20日涨跌',pct(r.return20)],['此前20日均成交额',money(previousAmount20)+' 日元'],['成交额 / 此前20日均额',valid(r.amount)&&valid(previousAmount20)&&previousAmount20>0?fmt(r.amount/previousAmount20)+'×':'—'],['行业成交额排名',valid(r.amountRank)?'第'+r.amountRank+'名':'—'],['总市值（非自由流通）',valid(r.totalCapMillions)?money(r.totalCapMillions*1e6)+' 日元':'—'],['自由流通市值','— 尚缺数据'],['对比日收盘',b?fmt(b.close)+' 日元':'—']];return `<div class="breadcrumb"><button data-view="overview">行业看板</button> / <button data-sector="${r.sector}">${esc(s?title(s):r.sector)}</button> / ${numCode(r.code)}</div><section class="panel"><div class="panel-head"><div><h2>${esc(r.name)}</h2><div class="subtitle">${numCode(r.code)} · ${esc(r.market)} · ${state.date}</div></div><div><div class="detail-price">${fmt(r.close)} <small style="font-size:12px">日元</small></div><div class="${tone(r.change)}" style="text-align:right">${pct(r.change)}</div></div></div>${jpStockContext(r,s)}<div class="detail-grid">${metrics.map(([k,v])=>`<div><label>${k}</label><b>${v}</b></div>`).join('')}</div></section><section class="panel"><div class="panel-head"><h3>近期量价</h3><div class="segments">${[['close','收盘价'],['change','每日涨跌'],['amount','成交额']].map(([k,t])=>`<button data-chart="${k}" class="${state.chart===k?'active':''}">${t}</button>`).join('')}</div></div>${state.chart==='close'?candlePanel(jpCandleHistory(r.code,history),state.date,'个股日K · 未复权（日元）'):state.chart==='change'?chart(history,'change',r.name):trendPanel(dates.filter(d=>d<=state.date).map(d=>({date:d,...(byStock.get(r.code)?.get(d)||{})})),state.chart,state.chart==='amount'?'真实成交额（日元）':'未复权收盘价（日元）',state.date,state.chart==='amount'?money:fmt)}<div class="chart-note">${state.chart==='close'?'日K四价为未复权价格（日元），拆并股可能导致跳空；涨跌幅另按拆并股因子计算。':state.chart==='amount'?'成交额单位为日元，使用真实成交额，不以收盘价乘成交量估算。':'按相邻归档交易日收盘及拆并股因子计算，不含现金分红。'} 缺失值断开，不补零。</div><details><summary>展开历史明细 · ${history.length}个交易日</summary><div class="data-scroll"><table><thead><tr><th>日期</th><th>收盘（日元）</th><th>涨跌幅</th><th>成交量（股）</th><th>成交额（日元）</th><th>行业成交额排名</th></tr></thead><tbody>${[...history].reverse().map(x=>`<tr><td>${x.date}</td><td>${fmt(x.close)}</td><td class="${tone(x.change)}">${pct(x.change)}</td><td>${fmt(x.volume,0)}</td><td>${money(x.amount)}</td><td>${valid(x.amountRank)?x.amountRank:'—'}</td></tr>`).join('')}</tbody></table></div></details></section><section class="panel"><div class="panel-head"><h3>行业成交额前10 · 上榜历史</h3><span class="tag">${badges.length} / ${history.length}个观测日</span></div><div class="history-tags">${badges.map(x=>`<button data-history-date="${x.date}">${x.date.slice(5)} · 第${x.amountRank}名</button>`).join('')||'<span class="subtitle">归档窗口内暂无上榜记录。</span>'}</div><p class="chart-note">只统计已归档日期和当时所属行业；不代表原代表／活跃 TOP10 的上榜历史。</p></section>`;}
+function stockView(){const r=rowFor(state.stock);if(!r)return '<div class="empty">该股票在所选日期没有普通股记录，请更换日期。</div>';const s=day().sectors.find(x=>x.code===r.sector),prices=DATA.priceRanks&&stockPrices.get(r.code);
+ const indexed=prices?new Map(prices.map(x=>[x.date,x])):byStock.get(r.code);
+ const timeline=dates.filter(date=>date<=state.date).map(date=>({date,...indexed.get(date)}));
+ const history=timeline.filter(p=>indexed.has(p.date)).slice(-120);
+ const badges=history.filter(x=>valid(x.amountRank)&&x.amountRank<=10);const b=indexed.get(baseDay()?.date||'');const previousAmount20=rollingValues(timeline,'amount',20,true).at(-1);const metrics=[['开盘',fmt(r.open)+' 日元'],['最高 / 最低',fmt(r.high)+' / '+fmt(r.low)],['成交量',fmt(r.volume,0)+' 股'],['真实成交额',money(r.amount)+' 日元'],['5日涨跌',pct(r.return5)],['10日涨跌',pct(r.return10)],['20日涨跌',pct(r.return20)],['此前20日均成交额',money(previousAmount20)+' 日元'],['成交额 / 此前20日均额',valid(r.amount)&&valid(previousAmount20)&&previousAmount20>0?fmt(r.amount/previousAmount20)+'×':'—'],['行业成交额排名',valid(r.amountRank)?'第'+r.amountRank+'名':'—'],['总市值（非自由流通）',valid(r.totalCapMillions)?money(r.totalCapMillions*1e6)+' 日元':'—'],['自由流通市值','— 尚缺数据'],['对比日收盘',b?fmt(b.close)+' 日元':'—']];return `<div class="breadcrumb"><button data-view="overview">行业看板</button> / <button data-sector="${r.sector}">${esc(s?title(s):r.sector)}</button> / ${numCode(r.code)}</div><section class="panel"><div class="panel-head"><div><h2>${esc(r.name)}</h2><div class="subtitle">${numCode(r.code)} · ${esc(r.market)} · ${state.date}</div></div><div><div class="detail-price">${fmt(r.close)} <small style="font-size:12px">日元</small></div><div class="${tone(r.change)}" style="text-align:right">${pct(r.change)}</div></div></div>${jpStockContext(r,s)}<div class="detail-grid">${metrics.map(([k,v])=>`<div><label>${k}</label><b>${v}</b></div>`).join('')}</div></section><section class="panel"><div class="panel-head"><h3>近期量价</h3><div class="segments">${[['close','收盘价'],['change','每日涨跌'],['amount','成交额']].map(([k,t])=>`<button data-chart="${k}" class="${state.chart===k?'active':''}">${t}</button>`).join('')}</div></div>${state.chart==='close'?candlePanel(jpCandleHistory(r.code,history),state.date,'个股日K · 未复权（日元）'):state.chart==='change'?chart(history,'change',r.name):trendPanel(timeline,state.chart,state.chart==='amount'?'真实成交额（日元）':'未复权收盘价（日元）',state.date,state.chart==='amount'?money:fmt)}<div class="chart-note">${state.chart==='close'?'日K四价为未复权价格（日元），拆并股可能导致跳空；涨跌幅另按拆并股因子计算。':state.chart==='amount'?'成交额单位为日元，使用真实成交额，不以收盘价乘成交量估算。':'按相邻归档交易日收盘及拆并股因子计算，不含现金分红。'} 缺失值断开，不补零。</div><details><summary>展开历史明细 · ${history.length}个交易日</summary><div class="data-scroll"><table><thead><tr><th>日期</th><th>收盘（日元）</th><th>涨跌幅</th><th>成交量（股）</th><th>成交额（日元）</th><th>行业成交额排名</th></tr></thead><tbody>${[...history].reverse().map(x=>`<tr><td>${x.date}</td><td>${fmt(x.close)}</td><td class="${tone(x.change)}">${pct(x.change)}</td><td>${fmt(x.volume,0)}</td><td>${money(x.amount)}</td><td>${valid(x.amountRank)?x.amountRank:'—'}</td></tr>`).join('')}</tbody></table></div></details></section><section class="panel"><div class="panel-head"><h3>行业成交额前10 · 上榜历史</h3><span class="tag">${badges.length} / ${history.length}个观测日</span></div><div class="history-tags">${badges.map(x=>`<button data-history-date="${x.date}">${x.date.slice(5)} · 第${x.amountRank}名</button>`).join('')||'<span class="subtitle">归档窗口内暂无上榜记录。</span>'}</div><p class="chart-note">只统计已归档日期和当时所属行业；不代表原代表／活跃 TOP10 的上榜历史。</p></section>`;}
 function help(){const d=day(),missing=d.records.filter(r=>!valid(r.change)).length;return `<section class="panel help"><h2>数据状态与计算口径</h2><p>来源：J-Quants API V2。最新行情 <b>${DATA.latestDate}</b>；归档 ${dates[0]} 至 ${dates.at(-1)}，共 ${dates.length} 个交易日。行业汇总保留全部已归档日期；个股历史按月加载，个股图默认观察最近120个交易日。完整原始归档保留在私有仓库。日本时区 Asia/Tokyo，金额为日元。</p><p>最近成功采集：${esc(DATA.update.lastSuccess||'—')}。当前来源状态：${esc(DATA.update.state)}。首尾日期不等于每只股票都有完整行情；无成交等原因可产生空值。</p><div class="notice">所选日期 ${state.date}：${d.records.length}只普通股记录，${missing}只日涨跌暂缺。缺失原因无法仅靠日线精确区分为停牌或无成交。</div><h3>行业表现</h3><p>首页为当日所属行业普通股的<b>有效样本等权平均</b>，不是东证行业指数或TOPIX。涨跌幅、5/10/20日使用各自有效样本，先算个股区间收益再在当日所属行业中等权平均；10日由完整窗口的拆并股调整日涨跌复利，任一天缺数则不纳入；行业详情显示样本覆盖，历史成分变化会影响可比性。</p><h3>价格、成交额与20日窗口</h3><p>个股涨跌结合区间拆并股因子计算，不含现金分红。价格图保留未复权收盘。图表的5/10/20/60/90日均额含当日；图表与个股详情的放大倍数使用此前20日均额（不含当日）。列表的“成交额倍数（含当日）”保留原数据定义，名称明确区分。缺失时对应窗口留空；都不是盘中量比。行业日涨跌均值曲线不是价格指数或区间收益。</p><h3>三种榜单分别看</h3><p>已实现的“行业成交额前10”仅按真实成交额排序，未应用原入池条件。原“代表TOP10”和“活跃TOP10”仍缺历史自由流通市值等字段，暂不出分、不生成名单。总市值不能替代自由流通市值。</p><h3>日期对比</h3><p>行业排名按当日成分股等权涨跌排序。“涨跌幅差”是两个日期日涨跌幅之差，单位百分点，不是两日之间的累计收益。上榜历史只来自归档窗口，不向前补造。</p><h3>自动更新</h3><p>GitHub 每天北京时间19:17、21:17取数并生成加密文件。休市时保留上个交易日；调度或数据源可能延迟，请以最新行情日期为准。页面不会在你阅读时切换日期；重新进入可获取新数据。</p><h3>访问与安全</h3><p>本页面外壳公开，行情文件使用 AES-256-GCM 加密。访问密码经 PBKDF2-SHA256（600,000次）派生密钥，仅在浏览器解密，不发送给网站、不持久保存。知道密码的人能够解密，因此请勿分享。J-Quants 密钥只存放于私有仓库，浏览器不使用它。</p><p>请使用足够长的专用密码。改密码不能让已经下载的旧加密文件失效，也不能撤回别人曾经解密的数据。</p><h3>日K范围</h3><p>近1、2、3、4、5年按钮按观测日期回溯日历年，每根蜡烛仍为一个交易日。中国行业指数及中日个股仅在四价齐全时绘图；日股行业等权涨跌及美股仅有点位的来源不能绘制价格K线。个股未复权，拆并股可能跳变。日股长历史仅按所选股票加载加密文件，不下载全市场五年记录。实际覆盖不足会明确提示。</p><h3>中日美市场</h3><p>日本使用J-Quants个股及东证33行业等权统计，中国使用申万行业指数及已采集个股，美国展示已接入的行业快照；各市场日期、币种与口径独立。分类对照是阅读参考，不是官方逐项等价映射。</p></section>`;}
 function renderContent(){if(['china','usa'].includes(state.market)&&state.view!=='mapping'){renderUS();return;}if(prepareHistory())return;if(state.market!=='japan'&&state.view!=='mapping'){ $('content').innerHTML=`<section class="panel empty"><h2>${state.market==='china'?'中国 A股':'美国'}行情尚未接入</h2><p>该市场没有导入真实个股日线，不借用日本数据。</p><button class="button" data-view="mapping">查看分类对照</button></section>`;return;} $('content').innerHTML=state.view==='overview'?overview():state.view==='sector'?sectorView():state.view==='stock'?stockView():state.view==='stocks'?jpStockRankPanel(day().records,'全市场')+rowsPanel(day().records,'全部普通股检索'):state.view==='mapping'?`<section class="panel mapping"><h2>中日美行业分类参考</h2><p>保留原项目分类资料；不是行情，也不代表一一对应。</p><div>${REFERENCE_HTML}</div></section>`:help();if(state.view==='overview'&&state.market==='japan'&&$('jpMarket'))JapanMarket.install($('jpMarket'),(sector,date)=>{state.search='';state.page=1;route({view:'sector',sector,date,base:''});window.scrollTo(0,0);});}
 
@@ -439,13 +667,13 @@ function cnStockPanel(sectorCode=''){
  const s=d.sectors.find(x=>x.code===sectorCode), expected=s?.expected||d.sectors.reduce((a,s)=>a+s.expected,0);
  const notice=`<div class="notice">个股日期 ${esc(d.date)} · 有效交易样本 ${rows.length}/${expected} · 成分观察 ${esc(d.membershipAsOf)} · ${cnQuoteSource(d)}。${esc(d.recoveryNote||'按已观察的申万成分统计。')}${bundle.status?.state==='failed'?'最近更新失败，以下保留旧归档。':''}成交量／成交额／涨幅榜不是原代表分或活跃分，原评分仍缺字段。</div>`;
  const stock=all.find(r=>r.code===cnStockCode);
- if(stock){const history=bundle.days.filter(x=>x.date<=usDate).map(x=>({date:x.date,row:x.rows.find(r=>r.code===stock.code)})).filter(x=>x.row);return notice+`<section class="panel"><button class="button" data-cn-back>← 返回个股排行</button><h2>${esc(stock.name)} <small class="cn-stock-symbol">${esc(stock.code)}</small></h2>${cnStockContext(stock)}<p class="cn-stock-quote">行情日期 ${esc(d.date)} · ${stock.sourceTime?'报价时间 '+esc(stock.sourceTime)+'（北京时间）':'收盘日线'}</p><div class="summary">${metric('股价',fmt(stock.close),'人民币元')}${metric('当日涨跌',pct(stock.change),'来源昨收计算',tone(stock.change))}${metric('成交额',valid(stock.amount)?fmt(stock.amount/1e8):'—','亿元；源字段非估算')}</div>${candlePanel(bundle.days.filter(x=>x.date<=usDate).map(x=>({date:x.date,...(x.rows.find(r=>r.code===stock.code)||{})})),usDate,'个股日K · 未复权（元）')}${trendPanel(bundle.days.filter(x=>x.date<=usDate).map(x=>({date:x.date,...(x.rows.find(r=>r.code===stock.code)||{})})),'amount','真实成交额（元）',usDate,money)}<p class="chart-note">个股价格均线基于未复权收盘，除权、拆并股可能产生跳变，不直接作为交易信号。</p><h3>每日量价与成交额上榜历史</h3><p>仅从真实归档开始；未核验复权数据，不计算跨日价格收益。</p><div class="grid">${history.reverse().map(x=>`<div class="compare-item"><label>${esc(x.date)}</label><strong class="${tone(x.row.change)}">${pct(x.row.change)}</strong><p>价格 ¥${fmt(x.row.close)} · 成交量 ${valid(x.row.volume)?fmt(x.row.volume/10000)+' 万股':'—'}</p><p>成交额 ${valid(x.row.amount)?fmt(x.row.amount/1e8)+' 亿元':'—'} · 行业内成交额 ${valid(x.row.amountRank)&&x.row.amountRank<=10?'第 '+x.row.amountRank+' 名（前10）':'未进入前10或缺数'}</p></div>`).join('')}</div></section>`;}
+ if(stock){const points=chinaSeries(stock.code,usDate),history=points.filter(r=>r.code).map(row=>({date:row.date,row}));return notice+`<section class="panel"><button class="button" data-cn-back>← 返回个股排行</button><h2>${esc(stock.name)} <small class="cn-stock-symbol">${esc(stock.code)}</small></h2>${cnStockContext(stock)}<p class="cn-stock-quote">行情日期 ${esc(d.date)} · ${stock.sourceTime?'报价时间 '+esc(stock.sourceTime)+'（北京时间）':'收盘日线'}</p><div class="summary">${metric('股价',fmt(stock.close),'人民币元')}${metric('当日涨跌',pct(stock.change),'来源昨收计算',tone(stock.change))}${metric('成交额',valid(stock.amount)?fmt(stock.amount/1e8):'—','亿元；源字段非估算')}</div>${candlePanel(points,usDate,'个股日K · 未复权（元）')}${trendPanel(points,'amount','真实成交额（元）',usDate,money)}<p class="chart-note">个股价格均线基于未复权收盘，除权、拆并股可能产生跳变，不直接作为交易信号。</p><h3>每日量价与成交额上榜历史</h3><p>仅从真实归档开始；未核验复权数据，不计算跨日价格收益。</p><div class="grid">${history.reverse().map(x=>`<div class="compare-item"><label>${esc(x.date)}</label><strong class="${tone(x.row.change)}">${pct(x.row.change)}</strong><p>价格 ¥${fmt(x.row.close)} · 成交量 ${valid(x.row.volume)?fmt(x.row.volume/10000)+' 万股':'—'}</p><p>成交额 ${valid(x.row.amount)?fmt(x.row.amount/1e8)+' 亿元':'—'} · 行业内成交额 ${valid(x.row.amountRank)&&x.row.amountRank<=10?'第 '+x.row.amountRank+' 名（前10）':'未进入前10或缺数'}</p></div>`).join('')}</div></section>`;}
  const ranked=cnRankRows(rows,cnRankMetric).slice(0,10);
  const sortField=cnRankMetric==='decline'?'change':cnRankMetric;
  const filtered=[...rows].sort((a,b)=>{const av=a[sortField],bv=b[sortField];return !valid(av)?(!valid(bv)?a.code.localeCompare(b.code):1):!valid(bv)?-1:(cnRankMetric==='decline'?av-bv:bv-av)||a.code.localeCompare(b.code);}).filter(r=>(r.name+' '+r.code+' '+r.sectorName).toLowerCase().includes(cnQuery.toLowerCase()));
  return notice+cnExclusionNotice({...d,excludedStocks:(d.excludedStocks||[]).filter(r=>!sectorCode||r.sector===sectorCode)})+`<section class="panel"><div class="panel-head"><h3>${sectorCode?'行业':'已采集样本'}${cnRankLabels[cnRankMetric]}前10</h3><div class="segments" aria-label="中国个股排行类型">${Object.entries(cnRankLabels).map(([key,label])=>`<button data-cn-rank="${key}" aria-pressed="${key===cnRankMetric}" class="${key===cnRankMetric?'active':''}">${label} TOP10</button>`).join('')}</div></div><p class="chart-note">${cnRankMetric==='decline'?'仅下跌股票，按当日涨跌幅从低到高（跌得最多在前）':cnRankMetric==='change'?'仅上涨股票，按当日涨幅从高到低':'按当日真实'+cnRankLabels[cnRankMetric]+'降序'}；不足10只不补位，并列时按股票代码。${cnRankMetric==='volume'?'成交量为成交股数，显示单位万股；不等于成交金额。':''}覆盖不足时仅为已采集样本排名，不是代表／活跃评分。</p><div class="stock-list">${cnListHead(cnRankMetric)}${ranked.map((r,i)=>cnListRow(r,i+1,cnRankMetric)).join('')||'<div class="empty">暂无有效数据。</div>'}</div></section><section class="panel"><div class="panel-head"><h3>${sectorCode?'行业成分股':'全部个股'}检索</h3><span class="tag">${filtered.length} 只匹配</span></div><form id="cnSearchForm" class="toolbar"><label class="grow">代码、名称或行业<input type="search" id="cnSearch" value="${esc(cnQuery)}" placeholder="例如：000938 或 紫光股份"></label><button class="button">搜索</button></form><p class="chart-note">按${cnRankLabels[cnRankMetric]}排序，显示前100只，可搜索定位。</p><div class="stock-list">${cnListHead(cnRankMetric)}${filtered.slice(0,100).map((r,i)=>cnListRow(r,i+1,cnRankMetric)).join('')||'<div class="empty">没有匹配的股票。</div>'}</div></section>`;
 }
-document.addEventListener('click',e=>{const b=e.target.closest('button');if(!DATA||state.market!=='china'||!b)return;if(b.dataset.cnRank&&Object.hasOwn(cnRankLabels,b.dataset.cnRank)){cnRankMetric=b.dataset.cnRank;renderUS();}if(b.dataset.cnStock){cnStockCode=b.dataset.cnStock;renderUS();}if(b.hasAttribute('data-cn-back')){cnStockCode='';renderUS();}if(b.dataset.usSector||b.hasAttribute('data-us-back')||b.dataset.view){cnStockCode='';cnQuery='';renderUS();}});
+document.addEventListener('click',e=>{const b=e.target.closest('button');if(!DATA||state.market!=='china'||!b)return;if(b.dataset.cnRank&&Object.hasOwn(cnRankLabels,b.dataset.cnRank)){cnRankMetric=b.dataset.cnRank;renderUS();}if(b.dataset.cnStock){cnStockCode=b.dataset.cnStock;renderUS();}if(b.hasAttribute('data-cn-back')){cnStockCode='';renderUS();}if(b.dataset.usSector||b.hasAttribute('data-us-back')||b.dataset.view){cnStockCode='';cnQuery='';}});
 document.addEventListener('submit',e=>{if(e.target.id==='cnSearchForm'){e.preventDefault();cnQuery=$('cnSearch').value.trim();renderUS();}});
 
 function cnDayKey(value) {
@@ -630,6 +858,7 @@ function cnUpdateStatus(bundle,day,stockBundle){
 }
 function renderUS(){
  marketColors();
+ if(prepareHistory())return;
  const china=state.market==='china', marketName=china?'中国 A股':'美国', count=china?31:19, source=china?'https://www.swsresearch.com/institute_sw/allIndex/releasedIndex':'https://nikkei225jp.com/nasdaq/';
  const bundle=china?DATA.cnIndustries:DATA.usIndustries, days=bundle?.days||[];
  $('heading').innerHTML=`<div class="page-head"><div><div class="eyebrow">${china?'CHINA / SHENWAN':'USA / INDUSTRY INDICES'}</div><h1>${marketName}行业指数</h1><p class="subtitle">${china?'申万 2021 · 31 个一级行业 · 每日收盘':'S&P 500 与 NASDAQ 分组观察 · 每日收盘归档'}</p></div>${china?'<form id="cnQuickForm" class="cn-quick-search" role="search"><label for="cnQuickInput">股票搜索</label><div class="cn-quick-field"><input id="cnQuickInput" type="search" placeholder="股票名称或代码，如紫光 / 000938" autocomplete="off"><button type="submit" class="button">搜索</button></div><div id="cnQuickResults" class="cn-quick-results" hidden></div></form>':''}</div>`;
@@ -651,13 +880,14 @@ function renderUS(){
  if(state.view==='help'){$('content').innerHTML=note+'<section class="panel"><h2>美股数据口径</h2><p>来源：nikkei225jp.com 的行业指数栏目。按美国交易日和纽约当地收盘时间核对最新归档。来源日期与抓取时间分开保存；只显示已获取的记录。对比值为两个日期各自当日涨跌幅之差（百分点），不是区间累计收益。原站股票卖买额属于估算，未纳入本看板。</p></section>';return;}
  if(state.view==='stocks'&&china){$('content').innerHTML=cnStockPanel();return;}
  if(state.view==='stocks'){$('content').innerHTML=note+'<section class="panel"><h2>本次先接入行业数据</h2><p>个股列表与评分尚未接入。</p><a href="https://nikkei225jp.com/nasdaq/stock.php" target="_blank" rel="noopener noreferrer">查看原站个股页面 ↗</a></section>';return;}
- const card=r=>{if(china)return cnSectorCard(r,cnCardMetrics(r,days,usDate,usBase,DATA.cnStocks?.days?.find(x=>x.date===usDate)));const old=base?.rows.find(x=>x.code===r.code);return `<button class="sector-card" data-us-sector="${esc(r.code)}"><div class="card-top"><h3>${esc(r.name)}</h3><strong class="${tone(r.change)}">${pct(r.change)}</strong></div><div class="native">指数点位 ${fmt(r.level)} · 点数变化 ${fmt(r.delta)}</div><div class="native">对比日涨幅 ${pct(old?.change)} · 差 ${valid(old?.change)&&valid(r.change)?fmt(r.change-old.change)+' 个百分点':'—'}</div></button>`;};
+ const activeDays=china?days.filter(d=>!d.lazy):days;
+ const card=r=>{if(china)return cnSectorCard(r,cnCardMetrics(r,activeDays,usDate,usBase,DATA.cnStocks?.days?.find(x=>x.date===usDate)));const old=base?.rows.find(x=>x.code===r.code);return `<button class="sector-card" data-us-sector="${esc(r.code)}"><div class="card-top"><h3>${esc(r.name)}</h3><strong class="${tone(r.change)}">${pct(r.change)}</strong></div><div class="native">指数点位 ${fmt(r.level)} · 点数变化 ${fmt(r.delta)}</div><div class="native">对比日涨幅 ${pct(old?.change)} · 差 ${valid(old?.change)&&valid(r.change)?fmt(r.change-old.change)+' 个百分点':'—'}</div></button>`;};
  const groups=china?['上游资源','材料化工','制造与军工','消费','医药与公用','TMT','金融地产与综合'].map(g=>[g,g]):[['sp500','S&P 500 · 11 个行业指数'],['nasdaq','NASDAQ · 8 个分类指数']];
  let detail='';if(selected){const history=days.filter(x=>x.date<=usDate).map(x=>({date:x.date,row:x.rows.find(r=>r.code===usSelected)})).filter(x=>x.row);detail=`<section class="panel calendar-panel"><button class="button" data-us-back>← 全部行业</button><h2>${esc(selected.name)} · 指数记录</h2><div class="summary">${metric('来源当日涨跌',pct(selected.change),'百分比',tone(selected.change))}${metric('指数点位',fmt(selected.level),'不是股票价格')}${metric('已归档观察',history.length,'日；无记录不补值')}</div><h3>行业月历 · 每天的涨跌</h3><p class="chart-note">按月查看，每格显示当日涨跌；点击日期查看下方均线、成交额和榜单。</p>${industryDateTree(history,selected.code,china)}</section>`;}
  
  if(!china&&selected)detail=trendPanel(days.filter(d=>d.date<=usDate).map(d=>({date:d.date,level:d.rows.find(r=>r.code===selected.code)?.level??null})),'level','行业指数 · 价格均线',usDate)+detail;
  if(china&&selected)detail='<section class="panel"><button class="button" data-us-back>← 全部行业</button><h2>'+esc(selected.name)+'</h2></section>'+(cnStockCode?'':cnIndustryTrends(selected.code,days,usDate))+(cnStockCode?'':detail)+cnStockPanel(selected.code);
- $('content').innerHTML=(china&&!selected?'<div id="cnMarket">'+ChinaMarket.render(ChinaMarket.adapt(DATA.cnMarket,days),usDate)+'</div>'+cnPeriodOverview(d,days,null)+cnSummary(d,DATA.cnStocks?.days?.find(x=>x.date===d.date)):'')+note+(detail||groups.map(([g,label])=>`<section class="panel"><h2>${label}</h2><div class="grid">${d.rows.filter(r=>r.group===g).sort((a,b)=>(valid(b.change)?b.change:-Infinity)-(valid(a.change)?a.change:-Infinity)).map(card).join('')}</div></section>`).join(''));
+ $('content').innerHTML=(china&&!selected?'<div id="cnMarket">'+ChinaMarket.render(ChinaMarket.adapt(DATA.cnMarket,activeDays),usDate)+'</div>'+cnPeriodOverview(d,activeDays,null)+cnSummary(d,DATA.cnStocks?.days?.find(x=>x.date===d.date)):'')+note+(detail||groups.map(([g,label])=>`<section class="panel"><h2>${label}</h2><div class="grid">${d.rows.filter(r=>r.group===g).sort((a,b)=>(valid(b.change)?b.change:-Infinity)-(valid(a.change)?a.change:-Infinity)).map(card).join('')}</div></section>`).join(''));
  if(china&&!selected&&$('cnMarket'))ChinaMarket.install($('cnMarket'),(code,date)=>{usSelected=code;usDate=date;cnStockCode='';renderUS();window.scrollTo(0,0);},()=>{usDate=days.at(-1).date;usBase='';renderUS();});
 }
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!DATA||!['usa','china'].includes(state.market)||!b)return;if(b.hasAttribute('data-cn-latest')){const bundle=state.market==='china'?DATA.cnIndustries:DATA.usIndustries;usDate=bundle.days.at(-1).date;usBase='';cnStockCode='';renderUS();}if(b.dataset.usSector){usSelected=b.dataset.usSector;renderUS();}if(b.hasAttribute('data-us-back')){usSelected='';renderUS();}});
@@ -686,7 +916,7 @@ function reportRows(){
  let rows=[],name=sel.catalog.find(r=>r.key===sel.key)?.name||'暂无报告',sectorName='',source='',kind=sel.kind==='stock'?'stock':'index';
  let unit=kind==='stock'?(china?'CNY':'JPY'):'点',currency=china?'CNY':japan?'JPY':'USD';
  if(china&&sel.kind==='stock'){
-  rows=(DATA.cnStocks?.days||[]).map(d=>({date:d.date,...(d.rows.find(r=>r.code===sel.code)||{})})).filter(r=>r.code);
+  rows=chinaSeries(sel.code).filter(r=>r.code);
   const latest=rows.at(-1);name=latest?.name||name;sectorName=latest?.sectorName||'';source='新浪行情与 ZZShare 历史日线 · 未复权价格；成交量为股、成交额为人民币元';
  }else if(japan&&sel.kind==='stock'){
   rows=stockPrices.get(sel.code)||[...(byStock.get(sel.code)?.entries()||[])].map(([date,r])=>({date,...r}));
@@ -697,13 +927,14 @@ function reportRows(){
   const r=rows.at(-1);name=r?title(r):name;sectorName='东证33行业 · 普通股等权';source='J-Quants 成分股等权涨跌 · 不是东证行业价格指数；成交额为已采集样本合计';
  }else{
   rows=((china?DATA.cnIndustries:DATA.usIndustries)?.days||[]).map(d=>({date:d.date,...(d.rows.find(r=>r.code===sel.code)||{})})).filter(r=>r.code).map(r=>({...r,close:r.level}));
-  if(china)rows=rows.map(r=>{const members=DATA.cnStocks?.days?.find(d=>d.date===r.date)?.rows.filter(x=>x.sector===sel.code)||[];return {...r,amount:members.length&&members.every(x=>valid(x.amount))?members.reduce((s,x)=>s+x.amount,0):null};});
+  if(china)rows=rows.map(r=>({...r,amount:sectorTotal(cnSnapshot(r.date),sel.code)}));
   name=rows.at(-1)?.name||name;sectorName=china?'申万一级行业指数':'来源网页行业指数';source=china?'申万宏源研究行业指数；金额为已采集成分股合计，非官方行业总额':'nikkei225jp 行业快照 · 尚缺四价及成交额';
  }
  rows=DailyReport.normalize(rows,kind);
  return {...sel,name,kind,sectorName,source,unit,currency,rows,asOf:rows.at(-1)?.date||dates.at(-1)};
 }
 function renderReports(){
+ if(prepareHistory())return;
  const selection=selectedReport();
  const identity=state.market+'|'+selection.key;
  if(identity!==reportIdentity){reportIdentity=identity;reportMonth='';reportDate='';}
@@ -712,7 +943,6 @@ function renderReports(){
  $('status').innerHTML='';$('controls').innerHTML='';
  document.querySelectorAll('nav [data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view==='reports'));
  document.querySelectorAll('[data-market]').forEach(b=>b.classList.toggle('active',b.dataset.market===state.market));
- if(prepareHistory())return;
  const m=reportRows(),months=[...new Set(m.rows.map(r=>r.date.slice(0,7)))];
  if(!months.includes(reportMonth))reportMonth=months.at(-1)||m.asOf.slice(0,7);
  const inMonth=m.rows.filter(r=>r.date.startsWith(reportMonth));

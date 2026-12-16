@@ -4,6 +4,7 @@ on:
     branches: ['delivery/*']
 permissions:
   contents: write
+  actions: read
   pages: write
   id-token: write
 concurrency:
@@ -34,12 +35,7 @@ jobs:
           node --check data-updates.js
           node --test tests/*.test.cjs
           node -e "const v=require('./vault.json');if(v.version!==1||v.cipher!=='AES-256-GCM'||v.iterations!==600000||Object.keys(v).sort().join(',')!=='cipher,compression,data,iterations,iv,kdf,salt,version')process.exit(1)"
-          if [ -d history ]; then
-            node -e "const fs=require('fs');for(const f of fs.readdirSync('history')){if(!/^japan-[0-9]{4}-[0-9]{2}\\.[a-f0-9]{16}\\.json$/.test(f))throw Error('Unexpected history asset');const v=JSON.parse(fs.readFileSync('history/'+f));if(v.version!==1||v.cipher!=='AES-256-GCM'||v.iterations!==600000||Object.keys(v).sort().join(',')!=='cipher,compression,data,iterations,iv,kdf,salt,version')throw Error('Invalid ciphertext')}"
-          fi
-          if [ -d prices ]; then
-            node -e "const fs=require('fs');for(const d of fs.readdirSync('prices')){if(!/^[a-zA-Z0-9]{2}$/.test(d))throw Error('Invalid price folder');for(const f of fs.readdirSync('prices/'+d)){if(!/^[a-zA-Z0-9]{1,12}\\.[a-f0-9]{16}\\.json$/.test(f)||!f.startsWith(d))throw Error('Unexpected price asset');const v=JSON.parse(fs.readFileSync('prices/'+d+'/'+f));if(v.version!==1||v.cipher!=='AES-256-GCM'||v.iterations!==600000||Object.keys(v).sort().join(',')!=='cipher,compression,data,iterations,iv,kdf,salt,version')throw Error('Invalid ciphertext')}}"
-          fi
+          node check-chunks.cjs
           mkdir site
           cp index.html market-health.js market-chart.js data-updates.js page-version.js app.js cn-market.js jp-market.js jp-market.css daily-report.js daily-report.css candles.js vault-cache.js style.css meta.js reference.js favicon.svg vault.json site/
           if [ -d history ]; then cp -R history site/; fi
@@ -55,6 +51,19 @@ jobs:
         with:
           path: site
           retention-days: 1
+      - name: Confirm this run's Pages artifact is visible before deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for wait in 2 4 8 16 30 45; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+              --jq '.artifacts[] | select(.name == "github-pages" and .expired == false) | .id' | grep -Eq '^[0-9]+$'; then
+              exit 0
+            fi
+            sleep "$wait"
+          done
+          echo "::error::Pages artifact is still unavailable after upload"
+          exit 1
       - name: Deploy
         id: deploy
         uses: actions/deploy-pages@v4
